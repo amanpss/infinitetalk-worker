@@ -32,9 +32,11 @@ COPY handler.py prepare_models.py start.sh /app/
 RUN chmod +x /app/start.sh
 
 WORKDIR /app
-# Fail the build (not the worker) if any import is broken.
+# Fail the build (not the worker) if any import is broken. xfuser queries the GPU name
+# at import time and the build machine has no GPU, so fake it for this check only.
 RUN python -c "import sys; sys.path.insert(0, '/app/InfiniteTalk'); \
-import torch, xformers, flash_attn, wan, runpod, boto3; \
+import torch; torch.cuda.get_device_name = lambda *a, **k: 'NVIDIA H100 80GB HBM3'; \
+import xformers, flash_attn, wan, runpod, boto3; \
 from src.audio_analysis.wav2vec2 import Wav2Vec2Model; \
 print('imports ok, torch', torch.__version__)"
 
