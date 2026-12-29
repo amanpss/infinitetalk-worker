@@ -21,7 +21,8 @@ Worker environment variables:
     LORA             LoRA file in MODEL_DIR/loras (e.g. fusionx.safetensors); LORA_SCALE (1.0),
                      LORA_STEPS (8) set the defaults used with it
     T5_CPU=1         keep the T5 text encoder on the CPU (saves ~11 GB VRAM)
-    OFFLOAD_MODEL=1  move models to the CPU between steps (low VRAM, slow)
+    MODEL_REPO       Hugging Face repo used as the endpoint's cached model (instead of a volume)
+    OFFLOAD_MODEL    move the DiT to the CPU between clips; "auto" (default) = on below 70 GB VRAM
     PERSISTENT_PARAMS  num_persistent_param_in_dit (e.g. 0 for very low VRAM)
     MAX_AUDIO_SECONDS  reject longer audio (default 120); split long audio client-side
     S3_ENDPOINT_URL, S3_BUCKET, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY, S3_REGION,
@@ -81,6 +82,16 @@ def env_flag(name):
 def model_dir():
     if os.environ.get("MODEL_DIR"):
         return Path(os.environ["MODEL_DIR"])
+    repo = os.environ.get("MODEL_REPO")
+    if repo:
+        # RunPod cached model (endpoint "Model" field): a Hugging Face cache layout.
+        root = Path("/runpod-volume/huggingface-cache/hub") / f"models--{repo.replace('/', '--')}"
+        ref = root / "refs" / "main"
+        snapshots = sorted((root / "snapshots").glob("*")) if (root / "snapshots").is_dir() else []
+        snap = root / "snapshots" / ref.read_text().strip() if ref.exists() else (snapshots or [None])[0]
+        if snap and Path(snap).is_dir():
+            return Path(snap)
+        sys.exit(f"Cached model {repo} not found under {root}; set it in the endpoint's Model field")
     for p in ("/runpod-volume/models", "/workspace/models"):
         if Path(p).is_dir():
             return Path(p)
@@ -92,7 +103,11 @@ QUANT = os.environ.get("QUANT") or None
 LORA = os.environ.get("LORA") or None
 LORA_SCALE = float(os.environ.get("LORA_SCALE", "1.0"))
 LORA_STEPS = int(os.environ.get("LORA_STEPS", "8"))
-OFFLOAD = env_flag("OFFLOAD_MODEL")
+# Keeping the bf16 DiT (~38 GB) on the GPU leaves no room for VAE decoding on 48 GB cards,
+# so by default offload it between clips (the official single-GPU default) below 70 GB.
+_offload = os.environ.get("OFFLOAD_MODEL", "auto").strip().lower()
+OFFLOAD = (torch.cuda.get_device_properties(0).total_memory < 70e9 if _offload == "auto"
+           else _offload in ("1", "true", "yes"))
 PERSISTENT = os.environ.get("PERSISTENT_PARAMS")
 MAX_AUDIO_SECONDS = float(os.environ.get("MAX_AUDIO_SECONDS", "120"))
 
@@ -147,12 +162,15 @@ def load_pipeline():
     audio_encoder = Wav2Vec2Model.from_pretrained(str(w2v), local_files_only=True).to("cpu")
     audio_encoder.feature_extractor._freeze_parameters()
     feature_extractor = Wav2Vec2FeatureExtractor.from_pretrained(str(w2v), local_files_only=True)
-    log.info(f"Models loaded in {time.time() - t0:.0f}s; GPU memory "
+    global LOAD_SECONDS
+    LOAD_SECONDS = round(time.time() - t0)
+    log.info(f"Models loaded in {LOAD_SECONDS}s; GPU memory "
              f"{torch.cuda.memory_allocated() / 1e9:.1f} GB / {torch.cuda.get_device_properties(0).total_memory / 1e9:.0f} GB "
              f"({torch.cuda.get_device_name(0)})")
     return pipe, feature_extractor, audio_encoder
 
 
+LOAD_SECONDS = None
 PIPE, FEATURE_EXTRACTOR, AUDIO_ENCODER = load_pipeline()
 
 
@@ -348,15 +366,23 @@ def selftest():
                 "size": size.strip(),
                 "seed": 42,
             }
+            torch.cuda.reset_peak_memory_stats()
             mp4, meta = generate(inp, work)
             shutil.copy(mp4, out_dir / f"selftest_{size.strip()}.mp4")
             meta["gpu_peak_gb"] = round(torch.cuda.max_memory_allocated() / 1e9, 1)
             results.append(meta)
             log.info(f"SELFTEST OK {meta}")
+        except Exception as e:  # keep going so every size gets tested
+            log.exception(f"SELFTEST {size} failed")
+            results.append({"size": size.strip(), "error": f"{type(e).__name__}: {e}"[:500]})
+            torch.cuda.empty_cache()
         finally:
             shutil.rmtree(work, ignore_errors=True)
     (out_dir / "selftest.json").write_text(json.dumps({
-        "gpu": torch.cuda.get_device_name(0), "quant": QUANT, "lora": LORA, "results": results}, indent=2))
+        "gpu": torch.cuda.get_device_name(0), "quant": QUANT, "lora": LORA, "offload": OFFLOAD,
+        "load_seconds": LOAD_SECONDS, "results": results}, indent=2))
+    if any("error" in r for r in results):
+        sys.exit(1)
 
 
 if __name__ == "__main__":

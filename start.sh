@@ -13,7 +13,8 @@ mkdir -p "$OUT"
 (cd "$OUT" && python -m http.server 8000 >/dev/null 2>&1 &)
 
 echo "Pod mode: preparing models in $MODEL_DIR (logs in $OUT/prepare.log)"
-if python -u /app/prepare_models.py --dir "$MODEL_DIR" $PREPARE_ARGS 2>&1 | tee "$OUT/prepare.log"; then
+UPLOAD=${HF_UPLOAD_REPO:+--upload $HF_UPLOAD_REPO}
+if python -u /app/prepare_models.py --dir "$MODEL_DIR" $PREPARE_ARGS $UPLOAD 2>&1 | tee "$OUT/prepare.log"; then
     python -u /app/handler.py --selftest 2>&1 | tee "$OUT/selftest.log" \
         && echo "SELFTEST PASSED" | tee "$OUT/status.txt" \
         || echo "SELFTEST FAILED" | tee "$OUT/status.txt"

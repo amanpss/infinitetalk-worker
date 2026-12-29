@@ -1,6 +1,6 @@
 """Download InfiniteTalk weights to a network volume (run once, on a Pod).
 
-    python prepare_models.py --dir /workspace/models [--fp8] [--lora fusionx lightx2v]
+    python prepare_models.py --dir /workspace/models [--fp8] [--lora fusionx lightx2v] [--upload user/repo]
 
 The Wan 14B DiT ships as fp32 shards (~65 GB). The pipeline casts it to bf16
 anyway, so we merge the shards and the InfiniteTalk weights into one bf16 file
@@ -15,7 +15,7 @@ import shutil
 from pathlib import Path
 
 import torch
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import HfApi, hf_hub_download, snapshot_download
 from safetensors.torch import load_file, save_file
 
 WAN = "Wan-AI/Wan2.1-I2V-14B-480P"
@@ -61,6 +61,9 @@ def main():
     p.add_argument("--dir", default=os.environ.get("MODEL_DIR", "/workspace/models"))
     p.add_argument("--fp8", action="store_true", help="also fetch the fp8 InfiniteTalk model (19.5 GB)")
     p.add_argument("--lora", nargs="*", default=[], choices=sorted(LORAS))
+    p.add_argument("--upload", metavar="REPO",
+                   help="upload the prepared folder to this private Hugging Face repo (needs HF_TOKEN), "
+                        "for use as a RunPod cached model")
     args = p.parse_args()
     out_dir = Path(args.dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -94,6 +97,15 @@ def main():
 
     total = sum(f.stat().st_size for f in out_dir.rglob("*") if f.is_file())
     print(f"Models ready in {out_dir} ({total / 1e9:.1f} GB)")
+
+    if args.upload:
+        # RunPod downloads the whole repo, so leave out the optional fp8 model.
+        api = HfApi()
+        api.create_repo(args.upload, private=True, exist_ok=True)
+        print(f"Uploading to https://huggingface.co/{args.upload} ...", flush=True)
+        api.upload_large_folder(repo_id=args.upload, repo_type="model", folder_path=str(out_dir),
+                                ignore_patterns=[".cache/**", "**/.cache/**", "_download/**", "quant_models/**"])
+        print("Upload complete", flush=True)
 
 
 if __name__ == "__main__":

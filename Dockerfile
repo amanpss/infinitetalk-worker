@@ -5,6 +5,7 @@ FROM nvidia/cuda:12.1.1-devel-ubuntu22.04
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
+    PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     HF_HUB_ENABLE_HF_TRANSFER=1
 
